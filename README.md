@@ -2,6 +2,12 @@
 
 Multi-account email intelligence: React + TypeScript frontend, FastAPI backend, Gmail + Outlook, Groq classification/chat, Gemini embeddings, and Qdrant semantic search. No demo data.
 
+## Screenshots
+
+![MailMind AI dashboard overview](image.png)
+![MailMind AI inbox with private email content redacted](image-1.png)
+![MailMind AI insights with private chat content redacted](image-2.png)
+
 ## Run
 
 Backend (Python 3.11+):
