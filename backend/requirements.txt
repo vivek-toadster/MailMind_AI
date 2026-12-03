@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sqlalchemy>=2
+pydantic>=2
+pydantic-settings
+httpx
+cryptography
+langchain-groq
+google-genai
+qdrant-client
+psycopg[binary]

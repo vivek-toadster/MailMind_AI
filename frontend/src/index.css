@@ -1,0 +1,11 @@
+@tailwind base; @tailwind components; @tailwind utilities;
+body { @apply bg-canvas text-ink font-sans antialiased text-sm; }
+@layer components {
+  .card { @apply bg-white border border-line rounded-2xl shadow-card; }
+  .btn { @apply inline-flex items-center justify-center gap-2 h-9 px-3.5 rounded-lg text-[13px] font-medium border border-line bg-white hover:bg-canvas transition disabled:opacity-50 disabled:pointer-events-none; }
+  .btn-primary { @apply btn bg-brand-500 border-brand-500 text-white hover:bg-brand-600; }
+  .input { @apply h-9 rounded-lg border border-line bg-white px-3 text-[13px] outline-none focus:border-brand-500 focus:ring-4 focus:ring-brand-50; }
+  .icon-btn { @apply h-8 w-8 grid place-items-center rounded-lg text-muted hover:bg-canvas hover:text-ink transition; }
+}
+:focus-visible { outline: 2px solid #5b5bd6; outline-offset: 2px; }
+::-webkit-scrollbar { width: 8px; height: 8px } ::-webkit-scrollbar-thumb { background: #dcdee8; border-radius: 8px }
