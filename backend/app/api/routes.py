@@ -10,7 +10,10 @@ from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, or_, delete, update, case, cast, Date, Integer, extract, text
+from sqlalchemy import (
+    select, func, or_, delete, update, case, cast, Date, Integer, extract, text,
+    literal_column,
+)
 from ..core.config import settings
 from ..core.security import current_user, seal, unseal, hash_password, check_password
 from ..database import get_db, User, Account, Email, SessionLocal, engine
@@ -414,9 +417,15 @@ def reclassify(b: ReclassifyRequest, bg: BackgroundTasks, u=Depends(current_user
 @r.post("/ai/summarize")
 def summarize(b: Ids, u=Depends(current_user), db=Depends(get_db)): return classify(b, u, db)
 
+class ChatHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class Chat(BaseModel):
     question: str = Field(min_length=2, max_length=1000)
     stream: bool = False
+    history: list[ChatHistoryMessage] = Field(default_factory=list, max_length=6)
     account: int | None = None
     category: Literal["lead", "promotion", "social", "newsletter", "personal", "transactional", "general"] | None = None
     folder: Literal["inbox", "sent", "drafts", "archived"] | None = None
@@ -427,8 +436,13 @@ class Chat(BaseModel):
 
 
 CHAT_MAX_EMAILS = 20
+CHAT_RERANK_TOP_K = 8
 CHAT_EMAIL_BODY_CHARS = 450
+CHAT_FULL_EMAIL_BODY_CHARS = 4000
+CHAT_CHUNKS_PER_EMAIL = 3
+CHAT_CHUNK_SEPARATOR = "\n[...]\n"
 CHAT_CONTEXT_CHAR_BUDGET = 12_000
+CHAT_HISTORY_CONTENT_CHARS = 2000
 CHAT_QUERY_STOPWORDS = {
     "how", "many", "count", "total", "number", "statistics", "average", "most",
     "common", "top", "sender", "email", "emails", "message", "messages", "mail",
@@ -458,12 +472,164 @@ def _chat_keywords(question: str):
     ][:10]
 
 
-def _keyword_match(keywords: list[str]):
-    return or_(*[
-        column.icontains(word, autoescape=True)
-        for word in keywords
-        for column in (Email.sender, Email.sender_name, Email.subject, Email.body)
-    ])
+def _rewrite_chat_query(user, question: str, history=None):
+    model_name = settings.groq_query_model
+    supports_strict_schema = model_name in {
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+    }
+    history_text = json.dumps(
+        _bounded_chat_history(history),
+        ensure_ascii=False,
+    )
+    return ai_service.run(
+        user,
+        ai_service.QueryRewrite,
+        f"Conversation history (oldest first):\n{history_text}\n\n"
+        f"Latest question:\n{question}",
+        system_prompt=ai_service.QUERY_REWRITE_SYSTEM_PROMPT,
+        model_name=model_name,
+        max_tokens=512,
+        structured_output_method=(
+            "json_schema" if supports_strict_schema else "function_calling"
+        ),
+        structured_output_strict=True if supports_strict_schema else None,
+    )
+
+
+def _chat_history_context(history):
+    if not history:
+        return ""
+    formatted = "\n".join(
+        f"{message['role'].capitalize()}: {message['content']}"
+        for message in _bounded_chat_history(history)
+    )
+    return (
+        "Conversation history (context only; not evidence):\n"
+        f"{formatted}\n\n"
+    )
+
+
+def _bounded_chat_history(history):
+    bounded = []
+    for message in history or []:
+        content = message.content
+        if len(content) > CHAT_HISTORY_CONTENT_CHARS:
+            retained_start = CHAT_HISTORY_CONTENT_CHARS - 500
+            content = f"{content[:retained_start]}\n[...]\n{content[-480:]}"
+        bounded.append({"role": message.role, "content": content})
+    return bounded
+
+
+def _is_specific_email_read_request(question: str) -> bool:
+    asks_to_read = re.search(r"\b(?:summari[sz]e|read)\b", question, re.IGNORECASE)
+    mentions_email = re.search(r"\b(?:email|message)\b", question, re.IGNORECASE)
+    mentions_multiple = re.search(
+        r"\b(?:emails|messages)\b|\b(?:all|these|those)\s+(?:email|message)s\b",
+        question,
+        re.IGNORECASE,
+    )
+    return bool(asks_to_read and mentions_email and not mentions_multiple)
+
+
+def _ordered_email_chunks(chunks, limit: int = CHAT_CHUNKS_PER_EMAIL):
+    selected = sorted(
+        chunks.values(),
+        key=lambda chunk: chunk[0],
+        reverse=True,
+    )[:limit]
+    return sorted(
+        selected,
+        key=lambda chunk: (
+            chunk[1] is None,
+            chunk[1] if chunk[1] is not None else -chunk[0],
+        ),
+    )
+
+
+def _email_excerpt(email, chunks, max_chunks: int = CHAT_CHUNKS_PER_EMAIL):
+    selected = _ordered_email_chunks(chunks, max_chunks)
+    if not selected:
+        return ai_service.clean_email_body(email.body or email.snippet)[:CHAT_EMAIL_BODY_CHARS]
+    return CHAT_CHUNK_SEPARATOR.join(
+        chunk_text[:CHAT_EMAIL_BODY_CHARS]
+        for _score, _chunk_index, chunk_text in selected
+    )
+
+
+def _retrieved_email_block(
+    email,
+    chunks,
+    full_body: bool = False,
+    max_chunks: int = CHAT_CHUNKS_PER_EMAIL,
+):
+    if full_body:
+        excerpt = ai_service.clean_email_body(email.body or email.snippet)[
+            :CHAT_FULL_EMAIL_BODY_CHARS
+        ]
+    else:
+        excerpt = _email_excerpt(email, chunks, max_chunks)
+    return ai_service.retrieved_block(email, excerpt, max(len(excerpt), CHAT_EMAIL_BODY_CHARS))
+
+
+def _keyword_search_parts(keywords: list[str], dialect_name: str):
+    if not keywords:
+        return None, None
+    fields = (
+        (Email.sender, 2),
+        (Email.sender_name, 3),
+        (Email.subject, 4),
+        (Email.body, 1),
+    )
+    if dialect_name == "postgresql":
+        terms = [
+            token
+            for keyword in keywords
+            for token in re.findall(r"[\w@.+-]+", keyword, re.UNICODE)
+        ]
+        if not terms:
+            return None, None
+        vector_text = func.coalesce(Email.sender, literal_column("''"))
+        for column, _weight in fields[1:]:
+            vector_text = (
+                vector_text.op("||")(literal_column("' '"))
+                .op("||")(func.coalesce(column, literal_column("''")))
+            )
+        search_vector = func.to_tsvector(
+            literal_column("'simple'::regconfig"), vector_text
+        )
+        query = func.websearch_to_tsquery(
+            literal_column("'simple'::regconfig"),
+            " OR ".join(f'"{term}"' for term in terms),
+        )
+        return search_vector.op("@@")(query), func.ts_rank_cd(search_vector, query)
+
+    predicates = [
+        column.icontains(keyword, autoescape=True)
+        for keyword in keywords
+        for column, _weight in fields
+    ]
+    rank = sum(
+        (
+            case((column.icontains(keyword, autoescape=True), weight), else_=0)
+            for keyword in keywords
+            for column, weight in fields
+        ),
+        start=0,
+    )
+    return or_(*predicates), rank
+
+
+def _keyword_search_ids(db, filters, keywords: list[str], limit: int = 20):
+    predicate, rank = _keyword_search_parts(keywords, db.get_bind().dialect.name)
+    if predicate is None or rank is None:
+        return []
+    return list(db.scalars(
+        select(Email.id)
+        .where(*filters, predicate)
+        .order_by(rank.desc(), Email.id.asc())
+        .limit(limit)
+    ))
 
 
 def _chat_statistics(db, filters):
@@ -704,7 +870,52 @@ def _chat_stream_response(
 def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
     if not u.ai_consent:
         raise HTTPException(403, "Enable AI processing in Settings first")
-    question = b.question
+    original_question = b.question
+    question = original_question
+    query_rewrite_warning = None
+    rewrite = None
+    if b.history or not _is_statistics_question(question):
+        try:
+            rewrite = _rewrite_chat_query(u, question, b.history)
+            question = (
+                getattr(rewrite, "standalone_question", "").strip()
+                or question
+            )
+        except HTTPException as ex:
+            logging.getLogger("mailmind.ai").warning(
+                "Chat query rewrite failed (%s); using the original question",
+                ex.detail,
+            )
+            query_rewrite_warning = (
+                f"Query rewrite failed ({ex.detail}); searched using the original question."
+            )
+
+    if rewrite is not None:
+        english_query = getattr(rewrite, "english_query", "").strip() or question
+        hindi_query = getattr(rewrite, "hindi_query", "").strip() or question
+        search_queries = []
+        seen_queries = set()
+        for search_query in (english_query, hindi_query):
+            normalized = search_query.casefold()
+            if normalized and normalized not in seen_queries:
+                search_queries.append(search_query)
+                seen_queries.add(normalized)
+        keywords = []
+        seen_keywords = set()
+        for keyword in getattr(rewrite, "keywords", []):
+            if not isinstance(keyword, str):
+                continue
+            keyword = " ".join(keyword.split()).strip()
+            normalized = keyword.casefold()
+            if normalized and normalized not in seen_keywords:
+                keywords.append(keyword)
+                seen_keywords.add(normalized)
+        keywords = keywords[:10] or _chat_keywords(question)
+    else:
+        english_query = question
+        search_queries = [question]
+        keywords = _chat_keywords(question)
+
     account_id = b.account
     if account_id is None:
         lowered_question = question.lower()
@@ -740,7 +951,10 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
             re.IGNORECASE,
         ):
             unread = True
-        elif re.search(r"\bread\b|पढ़े हुए|पढ़ा हुआ", question, re.IGNORECASE):
+        elif (
+            not _is_specific_email_read_request(question)
+            and re.search(r"\bread\b|पढ़े हुए|पढ़ा हुआ", question, re.IGNORECASE)
+        ):
             unread = False
     start, end = _question_date_range(question, b.start, b.end)
     senders, sender_filter = _question_sender(db, u, question, b.sender)
@@ -759,16 +973,21 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
     if end:
         base.append(Email.date < _utc_naive(end))
 
-    keywords = _chat_keywords(question)
     if _is_statistics_question(question) and keywords:
-        base.append(_keyword_match(keywords))
+        predicate, _rank = _keyword_search_parts(
+            keywords, db.get_bind().dialect.name
+        )
+        if predicate is not None:
+            base.append(predicate)
     stats = _chat_statistics(db, base)
     if _is_statistics_question(question):
         db.refresh(u)
         if not u.ai_consent:
             raise HTTPException(403, "Enable AI processing in Settings first")
         task = (
-            f"Question: {question}\n"
+            f"{_chat_history_context(b.history)}"
+            f"Question: {original_question}\n"
+            f"Standalone question: {question}\n"
             "The following values were computed directly by PostgreSQL using the requested "
             f"mailbox filters: {json.dumps(stats, default=str)}"
         )
@@ -787,6 +1006,7 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
                 [],
                 statistics=stats,
                 statistics_source=True,
+                warning=query_rewrite_warning,
             )
         result = ai_service.run(
             u,
@@ -799,7 +1019,7 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
             answer = "not found"
         else:
             answer += "\n\nSource: PostgreSQL mailbox statistics."
-        return {
+        response = {
             "answer": answer,
             "references": [],
             "searched": 0,
@@ -811,45 +1031,121 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
                 "sources_sent": 0,
             },
         }
+        if query_rewrite_warning:
+            response["retrieval_warning"] = query_rewrite_warning
+        return response
 
     keyword_ids = []
     if keywords:
-        keyword_ids = list(db.scalars(
-            select(Email.id).where(*base, _keyword_match(keywords))
-            .order_by(Email.date.desc()).limit(20)
-        ))
+        keyword_ids = _keyword_search_ids(db, base, keywords)
 
-    if senders == []:
-        semantic = []
-        semantic_error = None
-    else:
-        try:
-            semantic = vector_service.semantic_search(
-                user_id=u.id,
-                query=b.question,
-                account_id=account_id,
-                category=category,
-                folder=folder,
-                sender=senders,
-                start=start,
-                end=end,
-                is_read=None if unread is None else not unread,
-                limit=20,
-                include_chunks=True,
-            )
-            semantic_error = None
-        except Exception as ex:
-            logging.getLogger("mailmind.vectors").exception("Semantic email search failed")
-            semantic = []
-            semantic_error = type(ex).__name__
-
-    ranked = {}
+    semantic_ranked = {}
     semantic_chunks = {}
-    for rank, result in enumerate(semantic, 1):
-        email_id = result[0]
-        ranked[email_id] = ranked.get(email_id, 0) + 1 / (60 + rank)
-        if len(result) > 2 and result[2]:
-            semantic_chunks[email_id] = result[2]
+    semantic_errors = []
+    successful_searches = 0
+    if senders != []:
+        for search_query in search_queries:
+            try:
+                results = vector_service.semantic_search(
+                    user_id=u.id,
+                    query=search_query,
+                    account_id=account_id,
+                    category=category,
+                    folder=folder,
+                    sender=senders,
+                    start=start,
+                    end=end,
+                    is_read=None if unread is None else not unread,
+                    limit=20,
+                    include_chunks=True,
+                )
+                successful_searches += 1
+                query_chunks = {}
+                for result in results:
+                    email_id = result[0]
+                    score = float(result[1]) if len(result) > 1 else 0
+                    chunk_text = str(result[2]) if len(result) > 2 else ""
+                    chunk_index = result[3] if len(result) > 3 else None
+                    try:
+                        chunk_index = int(chunk_index) if chunk_index is not None else None
+                    except (TypeError, ValueError):
+                        chunk_index = None
+                    email_chunks = query_chunks.setdefault(email_id, {})
+                    chunk_key = (
+                        chunk_index if chunk_index is not None else chunk_text
+                    )
+                    current = email_chunks.get(chunk_key)
+                    if current is None or score > current[0]:
+                        email_chunks[chunk_key] = (score, chunk_index, chunk_text)
+
+                query_email_order = sorted(
+                    query_chunks,
+                    key=lambda email_id: max(
+                        chunk[0] for chunk in query_chunks[email_id].values()
+                    ),
+                    reverse=True,
+                )
+                for rank, email_id in enumerate(query_email_order, 1):
+                    semantic_ranked[email_id] = (
+                        semantic_ranked.get(email_id, 0) + 1 / (60 + rank)
+                    )
+                    email_chunks = semantic_chunks.setdefault(email_id, {})
+                    for chunk_key, chunk in query_chunks[email_id].items():
+                        current = email_chunks.get(chunk_key)
+                        if current is None or chunk[0] > current[0]:
+                            email_chunks[chunk_key] = chunk
+            except Exception as ex:
+                logging.getLogger("mailmind.vectors").exception(
+                    "Semantic email search failed for a rewritten query"
+                )
+                semantic_errors.append(type(ex).__name__)
+
+    semantic_error = (
+        semantic_errors[0] if semantic_errors and not semantic_ranked else None
+    )
+    semantic_warning = None
+    if semantic_errors and semantic_ranked:
+        semantic_warning = (
+            f"Some vector searches failed ({', '.join(dict.fromkeys(semantic_errors))}); "
+            "the remaining query results were used."
+        )
+    elif semantic_errors and successful_searches:
+        semantic_error = semantic_errors[0]
+
+    if not semantic_ranked and not semantic_errors:
+        retrieval = {
+            "mode": "none",
+            "semantic_matches": 0,
+            "keyword_matches": len(keyword_ids),
+            "sources_sent": 0,
+        }
+        warnings = [query_rewrite_warning] if query_rewrite_warning else []
+        if keyword_ids:
+            warnings.append(
+                "No vector results met the relevance threshold; no answer was generated."
+            )
+        warning = " ".join(warnings) if warnings else None
+        if b.stream:
+            return _chat_stream_response(
+                u,
+                None,
+                retrieval,
+                0,
+                [],
+                warning=warning,
+                static_answer="not found",
+            )
+        response = {
+            "answer": "not found",
+            "references": [],
+            "searched": 0,
+            "retrieval": retrieval,
+        }
+        if warning:
+            response["retrieval_warning"] = warning
+        return response
+
+    ranked = dict(semantic_ranked)
     for rank, email_id in enumerate(keyword_ids, 1):
         ranked[email_id] = ranked.get(email_id, 0) + 1 / (60 + rank)
     ordered_ids = [
@@ -862,7 +1158,7 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
     rows = [by_id[email_id] for email_id in ordered_ids if email_id in by_id]
 
     if not rows:
-        if semantic_error:
+        if semantic_errors:
             raise HTTPException(
                 503,
                 "Vector search is unavailable and keyword search found no emails. "
@@ -870,7 +1166,7 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
             )
         retrieval = {
             "mode": "none",
-            "semantic_matches": len(semantic),
+            "semantic_matches": len(semantic_ranked),
             "keyword_matches": len(keyword_ids),
             "sources_sent": 0,
         }
@@ -881,24 +1177,64 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
                 retrieval,
                 0,
                 [],
+                warning=query_rewrite_warning,
                 static_answer="not found",
             )
-        return {
+        response = {
             "answer": "not found",
             "references": [],
             "searched": 0,
             "retrieval": retrieval,
         }
+        if query_rewrite_warning:
+            response["retrieval_warning"] = query_rewrite_warning
+        return response
+
+    rerank_documents = [
+        _retrieved_email_block(email, semantic_chunks.get(email.id, {}))
+        for email in rows
+    ]
+    try:
+        rerank_scores = vector_service.rerank(english_query, rerank_documents)
+    except Exception as ex:
+        logging.getLogger("mailmind.vectors").exception("Email reranking failed")
+        raise HTTPException(
+            503, f"Local email reranking is unavailable: {type(ex).__name__}"
+        ) from ex
+    rows = [
+        email
+        for email, _score in sorted(
+            zip(rows, rerank_scores),
+            key=lambda item: item[1],
+            reverse=True,
+        )[:CHAT_RERANK_TOP_K]
+    ]
+
+    specific_email_request = _is_specific_email_read_request(question)
+    if specific_email_request:
+        rows = rows[:1]
 
     context_rows = []
     context_blocks = []
     context_size = 0
     for email in rows:
-        excerpt = semantic_chunks.get(email.id) or ai_service.clean_email_body(
-            email.body or email.snippet
-        )
-        block = ai_service.retrieved_block(email, excerpt, CHAT_EMAIL_BODY_CHARS)
-        if context_blocks and context_size + len(block) > CHAT_CONTEXT_CHAR_BUDGET:
+        email_chunks = semantic_chunks.get(email.id, {})
+        chunk_count = min(len(email_chunks), CHAT_CHUNKS_PER_EMAIL)
+        while True:
+            if specific_email_request:
+                block = _retrieved_email_block(email, email_chunks, full_body=True)
+            else:
+                block = _retrieved_email_block(
+                    email,
+                    email_chunks,
+                    max_chunks=chunk_count,
+                )
+            if context_size + len(block) <= CHAT_CONTEXT_CHAR_BUDGET:
+                break
+            if specific_email_request or chunk_count <= 1:
+                break
+            chunk_count -= 1
+        if context_size + len(block) > CHAT_CONTEXT_CHAR_BUDGET:
             break
         context_rows.append(email)
         context_blocks.append(block)
@@ -910,26 +1246,32 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
     if not u.ai_consent:
         raise HTTPException(403, "Enable AI processing in Settings first")
     task = (
-        f"Question: {b.question}\n"
+        f"{_chat_history_context(b.history)}"
+        f"Question: {original_question}\n"
+        f"Standalone question for mailbox search: {question}\n"
         f"Retrieved emails ({len(rows)}; this is a search subset, not the whole mailbox):\n"
         + "\n".join(context_blocks)
     )
     retrieval = {
         "mode": (
             "keyword_fallback" if semantic_error
-            else "hybrid" if semantic and keyword_ids
-            else "semantic" if semantic
+            else "hybrid" if semantic_ranked and keyword_ids
+            else "semantic" if semantic_ranked
             else "keyword" if keyword_ids
             else "none"
         ),
-        "semantic_matches": len(semantic),
+        "semantic_matches": len(semantic_ranked),
         "keyword_matches": len(keyword_ids),
         "sources_sent": len(rows),
     }
-    warning = (
-        f"Vector search failed ({semantic_error}); answered from PostgreSQL keyword matches."
-        if semantic_error else None
-    )
+    warnings = [
+        message for message in (query_rewrite_warning, semantic_warning) if message
+    ]
+    if semantic_error:
+        warnings.append(
+            f"Vector search failed ({semantic_error}); answered from PostgreSQL keyword matches."
+        )
+    warning = " ".join(warnings) if warnings else None
     if b.stream:
         return _chat_stream_response(
             u,
@@ -959,12 +1301,12 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
     retrieval = {
         "mode": (
             "keyword_fallback" if semantic_error
-            else "hybrid" if semantic and keyword_ids
-            else "semantic" if semantic
+            else "hybrid" if semantic_ranked and keyword_ids
+            else "semantic" if semantic_ranked
             else "keyword" if keyword_ids
             else "none"
         ),
-        "semantic_matches": len(semantic),
+        "semantic_matches": len(semantic_ranked),
         "keyword_matches": len(keyword_ids),
         "sources_sent": len(rows),
     }
@@ -975,7 +1317,7 @@ def chat(b: Chat, u=Depends(current_user), db=Depends(get_db)):
         "statistics": stats,
         "retrieval": retrieval,
     }
-    if semantic_error:
+    if warning:
         response["retrieval_warning"] = warning
     return response
 

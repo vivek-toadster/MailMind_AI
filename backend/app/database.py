@@ -86,3 +86,10 @@ def migrate_email_columns(target_engine=engine):
             for name, sql_type in additions.items():
                 if name not in columns:
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
+        if target_engine.dialect.name == "postgresql" and "emails" in tables:
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_emails_search_gin ON emails USING GIN "
+                "(to_tsvector('simple', coalesce(sender, '') || ' ' || "
+                "coalesce(sender_name, '') || ' ' || coalesce(subject, '') || ' ' || "
+                "coalesce(body, '')))"
+            ))

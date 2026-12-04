@@ -115,6 +115,34 @@ class GroqRetryTests(unittest.TestCase):
         self.assertIn("too large", raised.exception.detail)
 
 
+class GroqStructuredOutputTests(unittest.TestCase):
+    def test_gpt_oss_uses_json_schema_and_completion_token_parameter(self):
+        user = SimpleNamespace(ai_consent=True)
+        structured_model = Mock()
+        with patch(
+            "langchain_groq.ChatGroq",
+            return_value=structured_model,
+        ) as chat_groq:
+            result = ai_service.llm(
+                user,
+                ai_service.QueryRewrite,
+                model_name="openai/gpt-oss-20b",
+                max_tokens=256,
+                structured_output_method="json_schema",
+                structured_output_strict=True,
+            )
+
+        self.assertIs(result, structured_model.with_structured_output.return_value)
+        options = chat_groq.call_args.kwargs
+        self.assertEqual(options["model_kwargs"], {"max_completion_tokens": 256})
+        self.assertEqual(options["reasoning_effort"], "low")
+        structured_model.with_structured_output.assert_called_once_with(
+            ai_service.QueryRewrite,
+            method="json_schema",
+            strict=True,
+        )
+
+
 class ClassificationBatchTests(unittest.TestCase):
     def test_one_failure_does_not_stop_later_email(self):
         db = FakeDatabase()

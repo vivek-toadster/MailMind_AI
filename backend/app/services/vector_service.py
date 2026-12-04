@@ -6,6 +6,7 @@ import threading
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
+from typing import TypedDict
 
 from fastapi import HTTPException
 from qdrant_client import QdrantClient, models
@@ -16,16 +17,36 @@ from ..database import Account, Email
 from .ai_service import clean_email_body
 
 log = logging.getLogger("mailmind.vectors")
-MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-MODEL_DIMENSION = 384
-MODEL_TOKEN_LIMIT = 128
+
+
+class EmbeddingConfig(TypedDict):
+    name: str
+    dimension: int
+    token_limit: int
+    query_prefix: str
+    passage_prefix: str
+
+
+MODEL_CONFIG: EmbeddingConfig = {
+    "name": "intfloat/multilingual-e5-large",
+    "dimension": 1024,
+    "token_limit": 512,
+    "query_prefix": "query: ",
+    "passage_prefix": "passage: ",
+}
+MODEL_NAME = MODEL_CONFIG["name"]
+MODEL_DIMENSION = MODEL_CONFIG["dimension"]
+MODEL_TOKEN_LIMIT = MODEL_CONFIG["token_limit"]
 CHUNK_TOKEN_LIMIT = MODEL_TOKEN_LIMIT - 18
 CHUNK_OVERLAP_TOKENS = 20
-COLLECTION = "mailmind_emails_fastembed_384"
-LEGACY_COLLECTIONS = ("mailmind_emails",)
+MAX_MATCHING_CHUNKS_PER_EMAIL = 3
+COLLECTION = f"mailmind_emails_{MODEL_NAME.replace('/', '_').replace('-', '_')}"
+LEGACY_COLLECTIONS = ("mailmind_emails_fastembed_384", "mailmind_emails")
 POINT_NAMESPACE = uuid.UUID("41101c37-1035-4db4-b54a-a8004c4a23ee")
 _EMBEDDING_MODEL = None
 _EMBEDDING_LOCK = threading.Lock()
+_RERANKER_MODEL = None
+_RERANKER_LOCK = threading.Lock()
 
 
 def _client():
@@ -89,12 +110,41 @@ def _embedding_model():
         return _EMBEDDING_MODEL
 
 
-def _embed(texts: list[str]) -> list[list[float]]:
+def _reranker_model():
+    global _RERANKER_MODEL
+    with _RERANKER_LOCK:
+        if _RERANKER_MODEL is None:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+            _RERANKER_MODEL = TextCrossEncoder(
+                model_name=settings.fastembed_reranker_model,
+                threads=1,
+                lazy_load=False,
+            )
+        return _RERANKER_MODEL
+
+
+def rerank(query: str, documents: list[str]) -> list[float]:
+    if not documents:
+        return []
+    model = _reranker_model()
+    with _RERANKER_LOCK:
+        scores = [float(score) for score in model.rerank(query, documents)]
+    if len(scores) != len(documents):
+        raise RuntimeError(
+            f"FastEmbed reranker returned {len(scores)} scores for {len(documents)} documents"
+        )
+    return scores
+
+
+def _embed(texts: list[str], query: bool = False) -> list[list[float]]:
     if not texts:
         return []
     model = _embedding_model()
+    prefix = MODEL_CONFIG["query_prefix"] if query else MODEL_CONFIG["passage_prefix"]
+    prefixed_texts = [f"{prefix}{text}" for text in texts]
     with _EMBEDDING_LOCK:
-        vectors = [vector.tolist() for vector in model.embed(texts, batch_size=32)]
+        vectors = [vector.tolist() for vector in model.embed(prefixed_texts, batch_size=32)]
     if len(vectors) != len(texts):
         raise RuntimeError(f"FastEmbed returned {len(vectors)} vectors for {len(texts)} texts")
     for vector in vectors:
@@ -109,10 +159,12 @@ def _token_count(tokenizer, text: str) -> int:
     return len(tokenizer.encode(text).ids)
 
 
-def _chunks(text: str) -> list[str]:
+def _chunks(text: str, token_limit: int = CHUNK_TOKEN_LIMIT) -> list[str]:
     text = " ".join(text.split())
     if not text:
         return []
+    if token_limit < 1:
+        raise ValueError("FastEmbed chunk token limit must be positive")
     model = _embedding_model()
     tokenizer = model.model.tokenizer
     if tokenizer is None:
@@ -126,17 +178,18 @@ def _chunks(text: str) -> list[str]:
         offsets = [offset for offset in encoding.offsets if offset[1] > offset[0]]
         if not offsets:
             return []
-        token_budget = CHUNK_TOKEN_LIMIT - (len(encoding.ids) - len(offsets))
+        token_budget = token_limit - (len(encoding.ids) - len(offsets))
         if token_budget < 1:
             raise RuntimeError("FastEmbed model has no available chunk token budget")
 
         chunks = []
+        overlap = min(CHUNK_OVERLAP_TOKENS, token_budget - 1)
         start = 0
         while start < len(offsets):
             end = min(start + token_budget, len(offsets))
             while end > start:
                 candidate = text[offsets[start][0]:offsets[end - 1][1]].strip()
-                if _token_count(tokenizer, candidate) <= CHUNK_TOKEN_LIMIT:
+                if _token_count(tokenizer, candidate) <= token_limit:
                     break
                 end -= 1
             if end == start:
@@ -144,8 +197,32 @@ def _chunks(text: str) -> list[str]:
             chunks.append(candidate)
             if end >= len(offsets):
                 break
-            start = max(start + 1, end - CHUNK_OVERLAP_TOKENS)
+            start = max(start + 1, end - overlap)
     return chunks
+
+
+def _body_chunks_with_header(body: str, header: str) -> list[str]:
+    if not body.strip():
+        return []
+    model = _embedding_model()
+    tokenizer = model.model.tokenizer
+    if tokenizer is None:
+        raise RuntimeError("FastEmbed tokenizer did not load")
+
+    header = _chunks(header, CHUNK_TOKEN_LIMIT - 18)[0]
+    header_tokens = _token_count(tokenizer, header)
+    body_limit = CHUNK_TOKEN_LIMIT - header_tokens
+    while body_limit > 0:
+        body_chunks = _chunks(body, body_limit)
+        combined = [f"{header} {chunk}" for chunk in body_chunks]
+        over_limit = [
+            _token_count(tokenizer, chunk) - CHUNK_TOKEN_LIMIT
+            for chunk in combined
+        ]
+        if not any(count > 0 for count in over_limit):
+            return combined
+        body_limit -= max(count for count in over_limit)
+    raise ValueError("Email subject and sender leave no token budget for body text")
 
 
 def _email_document(email: Email):
@@ -155,21 +232,27 @@ def _email_document(email: Email):
         date = date.replace(tzinfo=timezone.utc)
     else:
         date = date.astimezone(timezone.utc)
-    content = (
+    header = (
         f"Sender: {email.sender or '(unknown)'}\n"
         f"Subject: {email.subject or '(no subject)'}\n"
-        f"Date: {date.isoformat()}\n\n{body}"
-    ).strip()
+        f"Date: {date.isoformat()}"
+    )
+    body_header = (
+        f"Subject: {' '.join((email.subject or '(no subject)').split())} | "
+        f"Sender: {' '.join((email.sender or '(unknown)').split())}"
+    )
     document_hash = hashlib.sha256(
         json.dumps(
             {
-                "content": content,
+                "format_version": 3,
+                "header": header,
+                "body": body,
                 "model": MODEL_NAME,
             },
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
-    return content, document_hash
+    return header, body, body_header, document_hash
 
 
 def _email_filter(user_id: int, email_id: int):
@@ -217,7 +300,11 @@ def _cleanup_old_chunks(client, user_id: int, email_id: int, expected_ids: set[s
         )
 
 
-def _email_payload(email: Email, chunk_text: str | None = None):
+def _email_payload(
+    email: Email,
+    chunk_text: str | None = None,
+    chunk_index: int | None = None,
+):
     date = email.date
     if date.tzinfo is None:
         date = date.replace(tzinfo=timezone.utc)
@@ -237,6 +324,8 @@ def _email_payload(email: Email, chunk_text: str | None = None):
     }
     if chunk_text is not None:
         payload["chunk_text"] = chunk_text
+    if chunk_index is not None:
+        payload["chunk_index"] = chunk_index
     return payload
 
 
@@ -311,8 +400,8 @@ def index_emails(db, user, account_id: int | None = None, force: bool = False):
             last_id = batch[-1].id
             pending = []
             for email in batch:
-                content, digest = _email_document(email)
-                chunks = _chunks(content)
+                header, body, body_header, digest = _email_document(email)
+                chunks = _chunks(header) + _body_chunks_with_header(body, body_header)
                 if not force and email.vector_hash == digest:
                     update_email_payload(email, client)
                     skipped += 1
@@ -335,7 +424,7 @@ def index_emails(db, user, account_id: int | None = None, force: bool = False):
                         models.PointStruct(
                             id=point_id,
                             vector=vectors[vector_index],
-                            payload=_email_payload(email, chunk),
+                            payload=_email_payload(email, chunk, chunk_index),
                         )
                     )
                     vector_index += 1
@@ -398,11 +487,17 @@ def semantic_search(user_id: int, query: str, account_id: int | None = None,
                     category: str | None = None, folder: str | None = None,
                     sender: str | list[str] | None = None, start: datetime | None = None,
                     end: datetime | None = None, is_read: bool | None = None,
-                    limit: int = 20, include_chunks: bool = False):
+                    limit: int = 20, include_chunks: bool = False,
+                    score_threshold: float | None = None):
+    threshold = (
+        settings.vector_score_threshold if score_threshold is None else score_threshold
+    )
+    if not 0 <= threshold <= 1:
+        raise ValueError("Vector score threshold must be between 0 and 1")
     client = _client()
     if not client.collection_exists(COLLECTION):
         return []
-    query_vector = _embed([query])[0]
+    query_vector = _embed([query], query=True)[0]
     conditions = [
         models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id))
     ]
@@ -437,8 +532,11 @@ def semantic_search(user_id: int, query: str, account_id: int | None = None,
                 )
             ],
         ),
-        limit=limit,
+        limit=(
+            limit * MAX_MATCHING_CHUNKS_PER_EMAIL if include_chunks else limit
+        ),
         with_payload=True,
+        score_threshold=threshold,
     )
     scores = {}
     for point in response.points:
@@ -447,19 +545,43 @@ def semantic_search(user_id: int, query: str, account_id: int | None = None,
         if email_id is None:
             continue
         score = float(point.score or 0)
+        if score < threshold:
+            continue
         if include_chunks:
-            current = scores.get(email_id)
+            chunk_index = payload.get("chunk_index")
+            try:
+                chunk_index = int(chunk_index) if chunk_index is not None else None
+            except (TypeError, ValueError):
+                chunk_index = None
+            chunk_text = str(payload.get("chunk_text") or "")
+            chunks = scores.setdefault(email_id, {})
+            chunk_key = chunk_index if chunk_index is not None else chunk_text
+            current = chunks.get(chunk_key)
             if current is None or score > current[0]:
-                scores[email_id] = (score, str(payload.get("chunk_text") or ""))
+                chunks[chunk_key] = (score, chunk_index, chunk_text)
         else:
             scores[email_id] = max(scores.get(email_id, float("-inf")), score)
     if include_chunks:
-        return [
-            (email_id, score, chunk_text)
-            for email_id, (score, chunk_text) in sorted(
-                scores.items(), key=lambda item: item[1][0], reverse=True
+        results = []
+        for email_id, chunks in sorted(
+            scores.items(),
+            key=lambda item: max(chunk[0] for chunk in item[1].values()),
+            reverse=True,
+        ):
+            selected = sorted(
+                chunks.values(), key=lambda chunk: chunk[0], reverse=True
+            )[:MAX_MATCHING_CHUNKS_PER_EMAIL]
+            selected.sort(
+                key=lambda chunk: (
+                    chunk[1] is None,
+                    chunk[1] if chunk[1] is not None else -chunk[0],
+                )
             )
-        ]
+            results.extend(
+                (email_id, score, chunk_text, chunk_index)
+                for score, chunk_index, chunk_text in selected
+            )
+        return results
     return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
 

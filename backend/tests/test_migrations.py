@@ -1,4 +1,7 @@
+from contextlib import contextmanager
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.pool import StaticPool
@@ -55,6 +58,30 @@ class SafeMigrationTests(unittest.TestCase):
             self.assertEqual(row, ("kept@example.test", "connected", 0, 0, 0))
         finally:
             engine.dispose()
+
+    def test_creates_postgresql_email_search_gin_index(self):
+        executed = []
+        connection = SimpleNamespace(
+            execute=lambda statement: executed.append(str(statement))
+        )
+
+        class PostgreSQLEngine:
+            dialect = SimpleNamespace(name="postgresql")
+
+            @contextmanager
+            def begin(self):
+                yield connection
+
+        inspector = Mock()
+        inspector.get_table_names.return_value = ["emails", "email_accounts"]
+        inspector.get_columns.return_value = []
+        with patch("app.database.inspect", return_value=inspector):
+            migrate_email_columns(PostgreSQLEngine())
+
+        index_statements = [sql for sql in executed if "CREATE INDEX" in sql]
+        self.assertEqual(len(index_statements), 1)
+        self.assertIn("USING GIN", index_statements[0])
+        self.assertIn("to_tsvector('simple'", index_statements[0])
 
 
 if __name__ == "__main__":

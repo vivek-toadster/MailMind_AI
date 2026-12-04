@@ -26,14 +26,15 @@ export function InsightList() {
 const PROMPTS = ['Summarize my unread emails', 'Which emails need an urgent response?', 'Give me a daily summary', 'Show potential business leads']
 type RetrievalInfo = { mode: string; semantic_matches: number; keyword_matches: number; sources_sent: number }
 type ChatMessage = { me: boolean; text: string; refs?: Mail[]; n?: number; retrieval?: RetrievalInfo; warning?: string }
+type ChatHistoryEntry = { role: 'user' | 'assistant'; content: string }
 type ChatStreamEvent = { type: string; text?: string; detail?: string; answer?: string; references?: Mail[]; searched?: number; retrieval?: RetrievalInfo; retrieval_warning?: string | null }
 
-async function streamChat(question: string, account: number | null, onEvent: (event: ChatStreamEvent) => void) {
+async function streamChat(question: string, account: number | null, history: ChatHistoryEntry[], onEvent: (event: ChatStreamEvent) => void) {
   const token = localStorage.getItem('mm_token')
   const response = await fetch('/api/ai/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify({ question, account, stream: true }),
+    body: JSON.stringify({ question, account, stream: true, history }),
   })
   if (response.status === 401) {
     localStorage.removeItem('mm_token')
@@ -79,7 +80,13 @@ export default function AIPage() {
       if (index !== assistantIndex) return message
       return { ...message, ...(typeof update === 'function' ? update(message) : update) }
     }))
-    try { await streamChat(text, s.account, event => {
+    const history = msgs.slice(-6).map((message): ChatHistoryEntry => ({
+      role: message.me ? 'user' : 'assistant',
+      content: message.text.length <= 4000
+        ? message.text
+        : `${message.text.slice(0, 3500)}\n[...]\n${message.text.slice(-480)}`,
+    })).filter(message => message.content.trim())
+    try { await streamChat(text, s.account, history, event => {
       if (event.type === 'meta') updateAssistant({ n: event.searched, retrieval: event.retrieval, warning: event.retrieval_warning || undefined })
       if (event.type === 'delta') updateAssistant(message => ({ text: message.text + (event.text || '') }))
       if (event.type === 'done') updateAssistant({ text: event.answer || 'not found', refs: event.references || [] })

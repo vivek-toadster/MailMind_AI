@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     database_url: str = ""
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
+    groq_query_model: str = "openai/gpt-oss-20b"
+    vector_score_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    fastembed_reranker_model: str = "BAAI/bge-reranker-v2-m3-int8"
     qdrant_host: str = "localhost"
     qdrant_port: int = 6333
     qdrant_api_key: str = ""
