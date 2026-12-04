@@ -79,13 +79,3 @@ Run Qdrant locally for development:
 
 Done: premium UI, login, multi-account OAuth, sync, unified inbox + actions, search, analytics, leads, AI classify/chat/insights.
 
-Not done yet:
-- Redis/Celery (sync runs in FastAPI background tasks), Alembic migrations (tables auto-created)
-- Sync follows Gmail and Microsoft Graph pagination and imports all messages; it still has no
-  incremental cursor, and messages permanently deleted at the provider are not removed locally
-- Charts and counts cover synced messages only; trash and spam are excluded
-- New emails are classified after sync; existing emails can be classified in batches or with
-  the reclassify-all action. There is no auto daily/weekly digest (ask in AI chat).
-- UI primitives are custom Tailwind components, not the shadcn/ui package
-- Attachments show metadata only (no download); no compose/reply
-- Production hardening: HTTPS + secure cookies, login rate limiting, token revocation on logout
