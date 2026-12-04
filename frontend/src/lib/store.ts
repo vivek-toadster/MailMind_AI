@@ -1,7 +1,7 @@
 import axios from 'axios'
 import { create } from 'zustand'
 
-export type Account = { id: number; provider: 'gmail' | 'outlook'; email: string; status: string; error: string; progress: number; last_sync: string | null; total: number; unread: number }
+export type Account = { id: number; provider: 'gmail' | 'outlook'; email: string; status: string; error: string; progress: number; last_sync: string | null; total: number; unread: number; indexing?: { running: boolean; indexed: number; total: number } }
 export type Mail = { id: number; account_id: number; sender_name: string; sender: string; subject: string; snippet: string; date: string; is_read: boolean; starred: boolean; folder: string; important: boolean; category: string; has_attachments: boolean; lead_status: string
   ai: null | { summary: string; explanation: string; importance: string; company: string; needs_response: boolean }
   body?: string; recipients?: string; attachments?: { name: string; size: number }[] }

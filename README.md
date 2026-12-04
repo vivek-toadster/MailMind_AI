@@ -1,6 +1,6 @@
 # MailMind AI
 
-Multi-account email intelligence: React + TypeScript frontend, FastAPI backend, Gmail + Outlook, Groq classification/chat, Gemini embeddings, and Qdrant semantic search. No demo data.
+Multi-account email intelligence: React + TypeScript frontend, FastAPI backend, Gmail + Outlook, Groq classification/chat, local FastEmbed embeddings, and Qdrant semantic search. No demo data.
 
 ## Screenshots
 
@@ -35,12 +35,17 @@ Index emails that were already synced:
     python -m app.cli index-emails --user-id USER_ID --account-id ACCOUNT_ID
     python -m app.cli index-emails --user-id USER_ID --force
 
-The command only indexes accounts whose owner has granted AI consent. Normal sync follows provider
-pagination and syncs the whole mailbox; after sync it classifies new messages and indexes emails
-when the owner has consented. `POST /api/ai/reclassify` starts a background reclassification for
-all emails (optionally scoped by `{"account": ACCOUNT_ID}`).
-Chat sends at most five bounded email excerpts per Groq request; oversized and rate-limited
-responses fail without repeating the request.
+The command only indexes accounts whose owner has granted AI consent. The backend syncs connected
+accounts at startup and every 15 minutes by default while it is running; configure
+`AUTO_SYNC_INTERVAL_MINUTES` (minimum 15) and `AUTO_SYNC_ON_STARTUP` in `.env` if needed.
+Manual sync remains available. Each cycle follows provider pagination and checks the full mailbox
+(there is no incremental cursor yet, so frequent schedules use more provider API quota). After sync
+it classifies new messages and indexes emails when the owner has consented.
+`POST /api/ai/reclassify` starts a background reclassification for all emails (optionally scoped by
+`{"account": ACCOUNT_ID}`).
+Chat searches up to 20 Qdrant results plus PostgreSQL keyword matches, then sends at most five
+bounded email excerpts per Groq request. Statistics use PostgreSQL aggregates, and transient Groq
+rate limits are retried.
 
 ## Credentials
 
@@ -54,12 +59,15 @@ Scope used: `gmail.modify`.
 
 **Groq**: set `GROQ_API_KEY` (and optionally `GROQ_MODEL` to a model your key can use), then enable AI in Settings.
 
-**Qdrant + Gemini embeddings**: start Qdrant locally or configure a secured Qdrant endpoint with
-`QDRANT_HOST`, `QDRANT_PORT`, and `QDRANT_API_KEY`. Set `EMBEDDING_API_KEY` to a Gemini API key;
-the default text embedding model is `gemini-embedding-001` with 768 dimensions. The model name and
-supported output dimensions are documented at
-[Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings). Email content is embedded
-only while the user has AI consent enabled. Revoking consent removes the user's indexed vectors.
+**Qdrant + local embeddings**: start Qdrant locally or configure a secured Qdrant endpoint with
+`QDRANT_HOST`, `QDRANT_PORT`, and `QDRANT_API_KEY`. FastEmbed downloads
+`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensions, about 0.22 GB) on its
+first use and runs it locally; no embedding API key is required. Long emails are split into
+overlapping chunks within the model's 128-token limit. Email content is indexed only while the user
+has AI consent enabled. Revoking consent removes the user's vectors.
+
+The `/api/accounts` response includes each account's `indexing` state with `running`, `indexed`, and
+`total`. Run `python -m app.cli index-emails` to resumably index already-synced emails in batches.
 
 Run Qdrant locally for development:
 
@@ -74,8 +82,7 @@ Done: premium UI, login, multi-account OAuth, sync, unified inbox + actions, sea
 Not done yet:
 - Redis/Celery (sync runs in FastAPI background tasks), Alembic migrations (tables auto-created)
 - Sync follows Gmail and Microsoft Graph pagination and imports all messages; it still has no
-  incremental cursor or scheduled sync, and messages permanently deleted at the provider are not
-  removed locally
+  incremental cursor, and messages permanently deleted at the provider are not removed locally
 - Charts and counts cover synced messages only; trash and spam are excluded
 - New emails are classified after sync; existing emails can be classified in batches or with
   the reclassify-all action. There is no auto daily/weekly digest (ask in AI chat).

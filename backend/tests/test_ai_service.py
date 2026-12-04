@@ -98,7 +98,7 @@ class GroqRetryTests(unittest.TestCase):
 
     def test_only_transient_groq_errors_are_retryable(self):
         self.assertFalse(ai_service._retryable_groq_error(self.status_error(413)))
-        self.assertFalse(ai_service._retryable_groq_error(self.status_error(429)))
+        self.assertTrue(ai_service._retryable_groq_error(self.status_error(429)))
         self.assertTrue(ai_service._retryable_groq_error(self.status_error(503)))
 
     def test_413_is_reported_without_repeating_the_request(self):

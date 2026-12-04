@@ -11,7 +11,10 @@ from .services.vector_service import index_emails
 def main():
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     commands = parser.add_subparsers(dest="command", required=True)
-    index = commands.add_parser("index-emails", help="Index consented, already-synced emails in Qdrant")
+    index = commands.add_parser(
+        "index-emails",
+        help="Resumably index consented, already-synced emails with local FastEmbed",
+    )
     index.add_argument("--user-id", type=int)
     index.add_argument("--account-id", type=int)
     index.add_argument("--force", action="store_true", help="Re-embed unchanged email content")

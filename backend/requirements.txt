@@ -6,6 +6,6 @@ pydantic-settings
 httpx
 cryptography
 langchain-groq
-google-genai
+fastembed>=0.9.1
 qdrant-client
 psycopg[binary]

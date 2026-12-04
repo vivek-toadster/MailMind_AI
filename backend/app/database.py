@@ -28,6 +28,9 @@ class Account(Base):
     error: Mapped[str] = mapped_column(Text, default="")
     progress: Mapped[int] = mapped_column(default=0)
     last_sync: Mapped[datetime | None]
+    vector_indexing: Mapped[bool] = mapped_column(default=False)
+    vector_indexed: Mapped[int] = mapped_column(default=0)
+    vector_index_total: Mapped[int] = mapped_column(default=0)
 
 class Email(Base):
     __tablename__ = "emails"
@@ -60,13 +63,26 @@ def get_db():
         yield db
 
 def migrate_email_columns(target_engine=engine):
-    columns = {column["name"] for column in inspect(target_engine).get_columns("emails")}
-    additions = {
+    inspector = inspect(target_engine)
+    tables = set(inspector.get_table_names())
+    email_additions = {
         "provider_labels": "JSON",
         "vector_hash": "VARCHAR(64)",
         "classification_pending": "BOOLEAN DEFAULT FALSE",
     }
+    account_additions = {
+        "vector_indexing": "BOOLEAN DEFAULT FALSE",
+        "vector_indexed": "INTEGER DEFAULT 0",
+        "vector_index_total": "INTEGER DEFAULT 0",
+    }
     with target_engine.begin() as conn:
-        for name, sql_type in additions.items():
-            if name not in columns:
-                conn.execute(text(f"ALTER TABLE emails ADD COLUMN {name} {sql_type}"))
+        for table, additions in (
+            ("emails", email_additions),
+            ("email_accounts", account_additions),
+        ):
+            if table not in tables:
+                continue
+            columns = {column["name"] for column in inspector.get_columns(table)}
+            for name, sql_type in additions.items():
+                if name not in columns:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
